@@ -1,5 +1,5 @@
 --!strict
--- Type definitions for the Noctalia plugin API (plugin_api 39).
+-- Type definitions for the Noctalia plugin API (plugin_api 59).
 --
 -- luau-lsp *definition file*: it declares the host-injected globals (noctalia.*,
 -- barWidget.*, shortcut.*, launcher.*, desktopWidget.*, panel.*, layer.*, ui.*) so authors
@@ -50,11 +50,14 @@ export type HttpStreamHandle = {
 export type Output = {
   name: string,
   description: string,
-  width: number,
+  width: number, -- logical size
   height: number,
-  x: number,
+  x: number, -- position in logical output space
   y: number,
-  scale: number,
+  scale: number, -- integer wl_output scale
+  pixelWidth: number, -- API 59. Displayed (post-rotation) size in pixels; a full-output wallpaper's size
+  pixelHeight: number, -- API 59
+  scaleFactor: number, -- API 59. Effective scale, possibly fractional (1.5)
   focused: boolean,
 }
 
@@ -169,12 +172,65 @@ export type NoctaliaIdle = {
   unwatch: (id: number) -> boolean, -- false for an unknown id
 }
 
+-- Night light snapshot from noctalia.nightlight.state() and watch callbacks. API 53.
+export type NightLightState = {
+  enabled: boolean, -- enabled setting, including a runtime override
+  force: boolean, -- forced night temperature
+  active: boolean, -- currently tinting the screen
+  transitioning: boolean, -- scheduled day/night fade in progress
+  phase: ("day" | "night"),
+  currentTemperature: number, -- Kelvin, -1 when no gamma is applied
+  targetTemperature: number, -- Kelvin, -1 when the schedule is unavailable
+  dayTemperature: number, -- Kelvin
+  nightTemperature: number, -- Kelvin
+  temperatureOverride: number, -- Kelvin from setTemperature(), -1 when none (API 58)
+}
+
+-- Night light control. API 53. Actions use the same runtime overrides as the bar
+-- widget and the noctalia CLI; they do not write config.toml. watch delivers the
+-- current snapshot immediately and then on every change, including fade ticks.
+-- At most 8 watches per entry; released on reload/stop.
+-- setTemperature (API 58) shows an integer 1000-10000 K instead of the scheduled
+-- or forced temperature while night light is enabled, with no fade or OSD; nil
+-- clears it. While set, targetTemperature reports it and transitioning is false.
+-- Shared by all plugins and the CLI (last call wins). Cleared by any enable,
+-- disable, toggle or force action (even one that changes nothing), by a config
+-- change to [nightlight] enabled or force, and when the runtime that set it last
+-- reloads or stops.
+export type NoctaliaNightLight = {
+  state: () -> NightLightState,
+  setEnabled: (enabled: boolean) -> (),
+  toggle: () -> (),
+  setForce: (force: boolean) -> (),
+  toggleForce: () -> (),
+  setTemperature: (kelvin: number?) -> (),
+  watch: (callback: (state: NightLightState) -> ()) -> number,
+  unwatch: (id: number) -> boolean, -- false for an unknown id
+}
+
 -- Umbriel IPC actions. API 45. `request` is Umbriel's typed action request without
 -- `cmd`, e.g. { action = "workspace-set-layout", layout = "dwindle" }. Returns false
 -- when no Umbriel socket is found. callback(ok, err) once Umbriel answers or the
 -- request fails; omit it for fire-and-forget. At most 16 pending callbacks per entry.
 export type NoctaliaUmbriel = {
   action: (request: { action: string, [string]: any }, callback: ((ok: boolean, err: string?) -> ())?) -> boolean,
+}
+
+-- Session compositor. API 54. name() is the detected compositor: "umbriel", "niri",
+-- "hyprland", "sway", "mango", "dwl", "labwc", "kde", or "unknown".
+-- subscribe opens a connection of its own to the compositor's event stream and calls
+-- callback(event, data) for every message, untouched: Umbriel {"event","data"} lines
+-- (options.events required, e.g. { "workspaces", "windows" }), niri single-key
+-- {Name: payload} objects, Hyprland `name>>data` lines (data as a string). Returns nil
+-- on other compositors. ("error", message) when Umbriel rejects the request;
+-- ("reset", nil) when the connection drops or the entry falls behind (full event queue:
+-- the shell drops the connection and resubscribes), before the compositor's fresh
+-- snapshot follows (Hyprland sends none; re-query it). Discard all state on "reset".
+-- At most 4 subscriptions per entry; released on reload/stop.
+export type NoctaliaCompositor = {
+  name: () -> string,
+  subscribe: (options: { events: { string }? }?, callback: (event: string, data: any) -> ()) -> number?,
+  unsubscribe: (id: number) -> boolean, -- false for an unknown id
 }
 
 export type LayerAnchor = "top" | "bottom" | "left" | "right"
@@ -215,6 +271,24 @@ export type CalendarEvent = {
   allDay: boolean, -- times are midnight-aligned
 }
 
+-- The shell's active MPRIS player from noctalia.mediaPlayer() (same choice as the bar media
+-- widget). API 51.
+export type MediaPlayer = {
+  busName: string, -- e.g. "org.mpris.MediaPlayer2.spotify"
+  identity: string,
+  desktopEntry: string,
+  status: string, -- "Playing" | "Paused" | "Stopped"
+  trackId: string,
+  title: string,
+  artists: { string },
+  album: string,
+  url: string, -- xesam:url, "" when absent
+  artUrl: string,
+  positionMs: number, -- projected to the moment of the call while playing (rate-scaled)
+  lengthMs: number, -- 0 when unknown
+  rate: number,
+}
+
 export type OsdOptions = {
   progress: number?, -- fill level 0..1, clamped; NaN raises. Omit for a text-only popup
   inactive: boolean?, -- muted icon/text, as the built-in popups use for "off" states
@@ -224,6 +298,15 @@ export type OsdOptions = {
 -- must not be empty; `value` is the text beside it, defaulting to "".
 export type NoctaliaOsd = {
   show: (icon: string, value: string?, opts: OsdOptions?) -> (),
+}
+
+-- A notification button. API 56.
+export type NotifyAction = { id: string, label: string }
+
+export type NotifyOptions = {
+  actions: { NotifyAction }, -- 1..6; ids unique, "inline-reply" reserved
+  onAction: string, -- global function name, called as onAction(id, context)
+  context: (string | number | boolean)?,
 }
 
 export type Noctalia = {
@@ -271,14 +354,22 @@ export type Noctalia = {
   -- The callback receives the canonical #RRGGBB color, or nil when cancelled.
   openColorPicker: (initialColor: string, onClose: (color: string?) -> ()) -> boolean,
 
-  notify: (title: string, body: string?) -> (),
-  notifyError: (title: string, body: string?) -> (),
+  -- options (API 56) adds up to 6 buttons; onAction names a global called as
+  -- onAction(id, context) when one is clicked. Id "default" is the toast body click.
+  notify: (title: string, body: string?, options: NotifyOptions?) -> (),
+  notifyError: (title: string, body: string?, options: NotifyOptions?) -> (),
+  -- Open a file with its default app / show it selected in the file manager. Paths
+  -- resolve like readFile. Inside onAction the click's activation token is forwarded. API 56.
+  openPath: (path: string) -> (),
+  revealPath: (path: string) -> (),
 
   copyToClipboard: (text: string, mimeType: string) -> boolean,
   clipboardText: () -> string?, -- nil when empty or non-text
   -- Read-only snapshot of the shell's synced calendars; nil until the first successful
   -- sync, so nil means "unknown", not "empty". API 37.
   calendarEvents: () -> { CalendarEvent }?,
+  -- Active MPRIS player, nil when none. Cheap enough to poll every frame. API 51.
+  mediaPlayer: () -> MediaPlayer?,
   getenv: (name: string) -> string?,
   expandPath: (path: string) -> string,
   formatTime: (pattern: string, unixSeconds: number?, timezone: string?) -> string,
@@ -289,8 +380,14 @@ export type Noctalia = {
   nowMs: () -> number, -- the only sub-second clock; formatTime and os.time are whole-second (API 12)
 
   -- System monitor. nil when [system.monitor] is disabled. The first systemStats call
-  -- opts this plugin into its optional CPU/GPU probes. API 12.
+  -- enables CPU temperature sampling. GPU values are cached; this call does not enable
+  -- GPU sampling. API 12; explicit GPU monitoring is required from API 46 onward.
   systemStats: () -> SystemStats?,
+  -- Request GPU temperature, usage and VRAM sampling for this entry. API 46.
+  -- Repeated requests are idempotent. Release with false when no longer displaying GPU
+  -- stats (including panel onClose); unloading also releases the request. Returns false
+  -- if enabling without a monitor service. gpu_poll_seconds = 0 still disables probing.
+  setGpuMonitoring: (enabled: boolean) -> boolean,
   -- Per-core usage in /proc/stat order; nil until the first delta lands. Offline cores are
   -- absent, so length can change and an index is not a core id.
   cpuCores: () -> { number }?,
@@ -343,8 +440,10 @@ export type Noctalia = {
   state: NoctaliaState,
   sound: NoctaliaSound,
   idle: NoctaliaIdle,
+  nightlight: NoctaliaNightLight,
   layer: NoctaliaLayer,
   umbriel: NoctaliaUmbriel,
+  compositor: NoctaliaCompositor,
   osd: NoctaliaOsd,
   json: NoctaliaJson,
   string: NoctaliaString,
@@ -461,6 +560,33 @@ export type UiLabelProps = {
   maxWidth: number?,
   maxLines: number?,
   textAlign: ("start" | "center" | "end")?,
+  shadow: boolean?, -- desktop-widget text shadow (API 51)
+}
+
+-- ui.fillLabel (API 51). One line (ellipsized at the end) with a progressive color fill.
+-- fillRanges is a flat { first1, last1, first2, last2, ... } array of 1-based inclusive byte
+-- positions in text (string.find results), one pair per segment; absent = the whole text, pairs
+-- off character boundaries are ignored. fillProgress p fills floor(p) segments fully and the next
+-- one by p - floor(p). Changing only fillProgress does not reshape the text.
+export type UiFillLabelProps = {
+  key: string?,
+  width: number?,
+  height: number?,
+  flexGrow: number?,
+  opacity: number?,
+  visible: boolean?,
+  text: string?,
+  fontSize: number?,
+  color: UiColor?,
+  fontWeight: ("thin" | "light" | "normal" | "medium" | "semibold" | "bold" | "heavy")?,
+  fontFamily: string?,
+  baseline: ("text" | "textFixedHeight" | "inkCentered" | "pictographic")?,
+  maxWidth: number?,
+  textAlign: ("start" | "center" | "end")?,
+  shadow: boolean?,
+  fillColor: UiColor?, -- default "primary"
+  fillRanges: { number }?,
+  fillProgress: number?, -- >= 0, default 0
 }
 
 -- ui.markdown. Read-only block; re-parsed only when text or the surface scale changes. API 21.
@@ -814,6 +940,7 @@ declare ui: {
   dropZone: (props: UiDropZoneProps, children: { UiNode }?) -> UiNode,
   box: (props: UiBoxProps?) -> UiNode,
   label: (props: UiLabelProps?) -> UiNode,
+  fillLabel: (props: UiFillLabelProps?) -> UiNode,
   markdown: (props: UiMarkdownProps?) -> UiNode,
   glyph: (props: UiGlyphProps?) -> UiNode,
   image: (props: UiImageProps?) -> UiNode,
@@ -886,6 +1013,7 @@ declare desktopWidget: {
   render: (tree: UiNode) -> (),
   setWantsSecondTicks: (wants: boolean) -> (), -- run update() on second boundaries
   setNeedsFrameTick: (needs: boolean) -> (), -- deliver onFrameTick(deltaMs) every frame
+  setVisible: (visible: boolean) -> (), -- hide the whole widget, background included (API 51)
 }
 
 -- ── panel.* - [[panel]] declarative UI ───────────────────────────────────────
